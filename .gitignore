@@ -1,0 +1,28 @@
+# Secrets and Environment Variables
+.env
+*.env.local
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Model Checkpoints and Cache
+saved_models/
+checkpoints/
+tmp_*/
+.cache/
+
+# Archives
+*.zip
+*.tar.gz
+*.tar
+
+# macOS system files
+.DS_Store
