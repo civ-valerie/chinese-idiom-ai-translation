@@ -1,11 +1,14 @@
-"""Main Execution Pipeline and Benchmark Runner for Chinese Chengyu Disambiguation.
+"""Main CLI Pipeline for Paper-Faithful Chinese Chengyu Disambiguation Benchmarking.
 
-This script orchestrates the end-to-end experimental workflow:
-1. Data Ingestion & Preprocessing (Almheiri/MultIdiom Chinese subset).
-2. Classical ML Models (TF-IDF + Logistic Regression, TF-IDF + SVC RBF).
-3. Deep Learning Fine-Tuning & Evaluation (bert-base-chinese on Apple Silicon MPS).
-4. Zero-Shot LLM Benchmarking (OpenAI API structure with offline fallback).
-5. Centralized Multi-Model Metric Aggregation and Side-by-Side Comparison.
+Orchestrates the SYDE 522 empirical evaluation framework:
+1. Idiom-Disjoint Train/Val/Test partitioning of Almheiri/MultIdiom (Chinese).
+2. Classical ML: Character N-Gram TF-IDF + L2 Logistic Regression & Linear SVM (hinge loss)
+   with 5-fold GroupKFold tuning + LogReg feature-weight interpretability.
+3. Deep Neural: Fine-tuned bert-base-chinese (multi-seed mean ± std).
+4. Zero-Shot LLM: DeepSeek-R1 (deepseek-reasoner) strictly zero-shot on full test set.
+5. Focused Diagnostics: Char vs. Jieba ablation, Idiom-Masked shortcut check, and
+   Cross-Register (sentence -> dialogue) transfer evaluation.
+6. Statistical Testing (exact McNemar's test + 95% bootstrap CIs) & LaTeX table export.
 """
 
 from __future__ import annotations
@@ -14,16 +17,12 @@ import argparse
 import json
 import logging
 import os
-import sys
 from typing import Any, Dict
 
-from bert_classifier import (
-    evaluate_bert_model,
-    predict_sample,
-    train_bert_classifier,
-)
+from bert_classifier import evaluate_bert_model, train_and_evaluate_bert_multiseed
 from classical_models import (
     evaluate_classical_models,
+    extract_logreg_top_features,
     train_classical_models,
 )
 from config import (
@@ -33,225 +32,217 @@ from config import (
     LLMEvalConfig,
     get_torch_device,
 )
-from data_loader import load_and_preprocess_multidiom
-from evaluate import build_benchmark_comparison_table
+from data_loader import compute_dataset_statistics, load_and_preprocess_multidiom
+from evaluate import (
+    build_benchmark_comparison_table,
+    build_latex_results_table,
+    mcnemar_exact_test,
+)
 from llm_eval import evaluate_llm_zero_shot
 
 logger = logging.getLogger("chengyu_disambiguation.main")
 
 
 def parse_arguments() -> argparse.Namespace:
-    """Parse command line arguments."""
     parser = argparse.ArgumentParser(
-        description="Benchmark Context-Dependent Chinese Chengyu Disambiguation."
+        description="SYDE 522 Chinese Chengyu Disambiguation Empirical Benchmark."
     )
     parser.add_argument(
         "--model",
         type=str,
         default="all",
         choices=["all", "classical", "bert", "llm"],
-        help="Model family to train and evaluate (default: 'all').",
+        help="Model family to evaluate (default: 'all').",
     )
     parser.add_argument(
-        "--idiom-disjoint",
+        "--random-split",
         action="store_true",
-        help="Use idiom-disjoint splitting (tests on novel, unseen Chengyu).",
+        help="Use Stratified Random split instead of the default Idiom-Disjoint split.",
     )
     parser.add_argument(
         "--epochs",
         type=int,
-        default=3,
-        help="Number of fine-tuning epochs for BERT (default: 3).",
+        default=4,
+        help="Fine-tuning epochs per BERT seed (default: 4).",
     )
     parser.add_argument(
-        "--batch-size",
+        "--seeds",
         type=int,
-        default=16,
-        help="Batch size for BERT training and evaluation (default: 16).",
-    )
-    parser.add_argument(
-        "--bert-dir",
-        type=str,
-        default="./saved_models/bert_chengyu",
-        help="Directory to save/load BERT weights (default: './saved_models/bert_chengyu').",
-    )
-    parser.add_argument(
-        "--skip-bert-train",
-        action="store_true",
-        help="Skip fine-tuning BERT if a checkpoint already exists in bert-dir.",
-    )
-    parser.add_argument(
-        "--llm-provider",
-        type=str,
-        default="openai",
-        choices=["openai", "deepseek"],
-        help="LLM provider: 'openai' or 'deepseek' (default: 'openai').",
+        nargs="+",
+        default=[42, 123, 456],
+        help="Random seeds for multi-seed BERT evaluation (default: 42 123 456).",
     )
     parser.add_argument(
         "--llm-model",
         type=str,
-        default=None,
-        help="Model identifier (defaults to 'gpt-4o-mini' for OpenAI, 'deepseek-chat' for DeepSeek).",
+        default="deepseek-reasoner",
+        help="Zero-shot LLM model name (default: 'deepseek-reasoner').",
     )
     parser.add_argument(
-        "--base-url",
+        "--llm-provider",
         type=str,
-        default=None,
-        help="Custom API base URL (defaults to 'https://api.deepseek.com' for deepseek).",
+        default="deepseek",
+        choices=["deepseek", "openai"],
+        help="LLM API provider (default: 'deepseek').",
     )
     parser.add_argument(
-        "--api-key",
-        type=str,
-        default=None,
-        help="API key (if omitted, reads DEEPSEEK_API_KEY or OPENAI_API_KEY from environment or .env).",
-    )
-    parser.add_argument(
-        "--llm-mock",
+        "--run-diagnostics",
         action="store_true",
-        help="Force offline simulated mock mode for LLM benchmarking.",
+        help="Run char-vs-jieba ablation, idiom-masked probe, and sentence->dialogue transfer.",
     )
     parser.add_argument(
-        "--llm-max-samples",
-        type=int,
-        default=40,
-        help="Limit number of test samples for LLM evaluation (default: 40).",
-    )
-    parser.add_argument(
-        "--output-report",
+        "--output-dir",
         type=str,
-        default="benchmark_summary.md",
-        help="Path to save markdown benchmark report (default: 'benchmark_summary.md').",
+        default="results",
+        help="Output directory for reports, caches, and LaTeX tables (default: 'results').",
     )
     return parser.parse_args()
 
 
-def run_pipeline():
-    """Execute the end-to-end benchmark pipeline."""
+def run_pipeline() -> None:
     args = parse_arguments()
+    os.makedirs(args.output_dir, exist_ok=True)
     device = get_torch_device()
+    idiom_disjoint = not args.random_split
 
-    print("\n" + "=" * 72)
-    print("  CHINESE CHENGYU DISAMBIGUATION: CONTEXT-DEPENDENT BENCHMARK PIPELINE")
-    print("=" * 72)
-    print(f"Hardware Acceleration : {device.type.upper()}")
-    print(f"Target Model(s)       : {args.model.upper()}")
-    print(f"Evaluation Strategy   : {'Idiom-Disjoint (Unseen Idioms)' if args.idiom_disjoint else 'Stratified Random'}")
-    print("=" * 72 + "\n")
-
-    # 1. Ingest and partition dataset
-    dataset_cfg = DatasetConfig()
     train_samples, val_samples, test_samples = load_and_preprocess_multidiom(
-        config=dataset_cfg,
-        idiom_disjoint=args.idiom_disjoint,
+        config=DatasetConfig(),
+        idiom_disjoint=idiom_disjoint,
     )
+    stats = compute_dataset_statistics(train_samples + val_samples + test_samples)
+    logger.info(f"Dataset stats: {json.dumps(stats, ensure_ascii=False)}")
 
-    benchmark_results: Dict[str, Dict[str, Any]] = {}
+    y_test = [s.label for s in test_samples]
+    sentence_results: Dict[str, Dict[str, Any]] = {}
+    dialogue_results: Dict[str, Dict[str, Any]] = {}
+    classical_bundles = None
+    bert_bundle = None
 
-    # 2. Classical Models (TF-IDF + LogReg, TF-IDF + SVC)
-    if args.model in ["all", "classical"]:
-        logger.info("=== STEP 1: CLASSICAL ML PIPELINES ===")
+    if args.model in ("all", "classical"):
         classical_cfg = ClassicalModelConfig()
-        classical_models = train_classical_models(train_samples, config=classical_cfg)
-        classical_results = evaluate_classical_models(classical_models, test_samples)
-        benchmark_results.update(classical_results)
+        classical_bundles = train_classical_models(train_samples, config=classical_cfg, analyzer="char")
+        sentence_results.update(
+            evaluate_classical_models(classical_bundles, test_samples, text_field="sentence")
+        )
+        top_feats = extract_logreg_top_features(
+            classical_bundles["TF-IDF + Logistic Regression"]["pipeline"], top_k=12
+        )
+        logger.info(f"LogReg top literal n-grams: {top_feats['literal_top'][:6]}")
+        logger.info(f"LogReg top idiomatic n-grams: {top_feats['idiomatic_top'][:6]}")
 
-    # 3. Deep Learning Sequence Classifier (bert-base-chinese)
-    if args.model in ["all", "bert"]:
-        logger.info("=== STEP 2: BERT SEQUENCE CLASSIFIER ===")
+    if args.model in ("all", "bert"):
         bert_cfg = BertConfig(
             num_train_epochs=args.epochs,
-            batch_size=args.batch_size,
-            output_dir=args.bert_dir,
+            seeds=tuple(args.seeds),
+            output_dir=os.path.join(args.output_dir, "bert_checkpoints"),
         )
-
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
-
-        if args.skip_bert_train and os.path.exists(args.bert_dir):
-            logger.info(f"Loading existing BERT checkpoint from '{args.bert_dir}'...")
-            tokenizer = AutoTokenizer.from_pretrained(args.bert_dir)
-            model = AutoModelForSequenceClassification.from_pretrained(args.bert_dir)
-        else:
-            model, tokenizer, _ = train_bert_classifier(
-                train_samples,
-                val_samples,
-                config=bert_cfg,
-            )
-
-        bert_results = evaluate_bert_model(
-            model=model,
-            tokenizer=tokenizer,
-            test_samples=test_samples,
-            device=device,
-            batch_size=args.batch_size,
+        bert_bundle = train_and_evaluate_bert_multiseed(
+            train_samples, val_samples, test_samples, config=bert_cfg
         )
-        benchmark_results["BERT Sequence Classifier (bert-base-chinese)"] = bert_results
+        sentence_results["Chinese BERT (bert-base-chinese)"] = bert_bundle["representative_metrics"]
 
-    # 4. LLM Zero-Shot Benchmark
-    if args.model in ["all", "llm"]:
-        logger.info("=== STEP 3: LLM ZERO-SHOT BENCHMARK ===")
-        # Determine model name and provider
-        provider = args.llm_provider.lower()
-        if args.llm_model:
-            model_name = args.llm_model
-        else:
-            model_name = "deepseek-chat" if provider == "deepseek" else "gpt-4o-mini"
-
-        base_url = args.base_url or ("https://api.deepseek.com" if provider == "deepseek" else None)
+    if args.model in ("all", "llm"):
         llm_cfg = LLMEvalConfig(
-            provider=provider,
-            model_name=model_name,
-            base_url=base_url,
+            provider=args.llm_provider,
+            model_name=args.llm_model,
+            base_url="https://api.deepseek.com" if args.llm_provider == "deepseek" else None,
+            cache_path=os.path.join(args.output_dir, f"{args.llm_model}_sentence_cache.jsonl"),
         )
-
-        # Check for provider-specific or generic API key
-        if provider == "deepseek":
-            effective_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        else:
-            effective_key = args.api_key or os.environ.get("OPENAI_API_KEY") or os.environ.get("DEEPSEEK_API_KEY")
-
-        use_mock = args.llm_mock or not effective_key
-        llm_results = evaluate_llm_zero_shot(
+        sentence_results[f"Zero-Shot LLM ({args.llm_model})"] = evaluate_llm_zero_shot(
             test_samples=test_samples,
             config=llm_cfg,
-            api_key=args.api_key,
-            mock_mode=use_mock,
-            max_samples=args.llm_max_samples,
+            text_field="sentence",
         )
-        llm_name = f"LLM Zero-Shot ({provider}: {model_name}{' [MOCK]' if use_mock else ''})"
-        benchmark_results[llm_name] = llm_results
 
-    # 5. Centralized Comparison Table
-    print("\n" + "=" * 72)
-    print("  FINAL COMPARATIVE BENCHMARK SUMMARY")
-    print("=" * 72)
-    summary_table = build_benchmark_comparison_table(benchmark_results, table_format="github")
-    print("\n" + summary_table + "\n")
+    # Diagnostics (char vs jieba, idiom-masked, sentence -> dialogue transfer)
+    if args.run_diagnostics:
+        if classical_bundles is not None:
+            logger.info("--- Diagnostic: Jieba Word-Segmentation Ablation ---")
+            jieba_bundles = train_classical_models(train_samples, analyzer="jieba")
+            evaluate_classical_models(jieba_bundles, test_samples, text_field="sentence")
 
-    # Save Markdown report
-    if args.output_report:
-        with open(args.output_report, "w", encoding="utf-8") as f:
-            f.write("# Context-Dependent Chinese Chengyu Disambiguation Benchmark\n\n")
-            f.write(f"- **Acceleration Device:** `{device}`\n")
-            f.write(f"- **Split Scheme:** `{'Idiom-Disjoint' if args.idiom_disjoint else 'Stratified Random'}`\n")
-            f.write(f"- **Train Samples:** {len(train_samples)}\n")
-            f.write(f"- **Validation Samples:** {len(val_samples)}\n")
-            f.write(f"- **Test Samples:** {len(test_samples)}\n\n")
-            f.write("## Model Performance Comparison\n\n")
-            f.write(summary_table + "\n\n")
-            f.write("## Confusion Breakdown\n\n")
-            for name, res in benchmark_results.items():
-                cb = res["confusion_breakdown"]
-                f.write(f"### {name}\n")
-                f.write(f"- True Negatives (Literal): {cb['true_negatives']}\n")
-                f.write(f"- False Positives (Predicted Idiomatic, Actually Literal): {cb['false_positives']}\n")
-                f.write(f"- False Negatives (Predicted Literal, Actually Idiomatic): {cb['false_negatives']}\n")
-                f.write(f"- True Positives (Idiomatic): {cb['true_positives']}\n\n")
+            logger.info("--- Diagnostic: Idiom-Masked Shortcut Probe (Classical) ---")
+            evaluate_classical_models(classical_bundles, test_samples, text_field="masked_sentence")
 
-        logger.info(f"Report written to '{args.output_report}'.")
+            logger.info("--- Diagnostic: Cross-Register Transfer (sentence -> dialogue) ---")
+            dialogue_results.update(
+                evaluate_classical_models(classical_bundles, test_samples, text_field="dialogue")
+            )
 
-    print("=" * 72)
-    print("  PIPELINE EXECUTION COMPLETE")
-    print("=" * 72 + "\n")
+        if bert_bundle is not None:
+            logger.info("--- Diagnostic: Idiom-Masked Shortcut Probe (BERT) ---")
+            evaluate_bert_model(
+                bert_bundle["representative_model"],
+                bert_bundle["tokenizer"],
+                test_samples,
+                device=device,
+                text_field="masked_sentence",
+                mask_idiom_segment=True,
+            )
+            logger.info("--- Diagnostic: Cross-Register Transfer (BERT sentence -> dialogue) ---")
+            dialogue_results["Chinese BERT (bert-base-chinese)"] = evaluate_bert_model(
+                bert_bundle["representative_model"],
+                bert_bundle["tokenizer"],
+                test_samples,
+                device=device,
+                text_field="dialogue",
+            )
+
+        if args.model in ("all", "llm"):
+            llm_dlg_cfg = LLMEvalConfig(
+                provider=args.llm_provider,
+                model_name=args.llm_model,
+                base_url="https://api.deepseek.com" if args.llm_provider == "deepseek" else None,
+                cache_path=os.path.join(args.output_dir, f"{args.llm_model}_dialogue_cache.jsonl"),
+            )
+            dialogue_results[f"Zero-Shot LLM ({args.llm_model})"] = evaluate_llm_zero_shot(
+                test_samples=test_samples,
+                config=llm_dlg_cfg,
+                text_field="dialogue",
+            )
+
+    # Pairwise McNemar's Tests
+    model_names = list(sentence_results.keys())
+    mcnemar_summary = {}
+    for i in range(len(model_names)):
+        for j in range(i + 1, len(model_names)):
+            m1, m2 = model_names[i], model_names[j]
+            mcnemar_summary[f"{m1} vs {m2}"] = mcnemar_exact_test(
+                y_test, sentence_results[m1]["y_pred"], sentence_results[m2]["y_pred"]
+            )
+
+    # Summary output & LaTeX table
+    md_table = build_benchmark_comparison_table(sentence_results, table_format="github")
+    latex_table = build_latex_results_table(
+        sentence_results,
+        caption=(
+            "Performance comparison on the held-out Idiom-Disjoint test set "
+            "(N=120; 60 unseen idioms, 60 literal / 60 idiomatic)."
+        ),
+        label="tab:main_results",
+    )
+    print("\n=== MAIN SENTENCE BENCHMARK ===\n" + md_table + "\n")
+    print("=== LATEX TABLE ===\n" + latex_table + "\n")
+
+    report_path = os.path.join(args.output_dir, "benchmark_summary.md")
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write("# Chinese Chengyu Disambiguation — Empirical Benchmark Report\n\n")
+        f.write(f"- **Split Scheme:** `{'Idiom-Disjoint' if idiom_disjoint else 'Stratified Random'}`\n")
+        f.write(f"- **Device:** `{device}`\n")
+        f.write(f"- **Splits:** Train={len(train_samples)}, Val={len(val_samples)}, Test={len(test_samples)}\n\n")
+        f.write("## Main Sentence Test Set Results\n\n")
+        f.write(md_table + "\n\n")
+        if dialogue_results:
+            f.write("## Cross-Register Generalization (Sentence -> Dialogue)\n\n")
+            f.write(build_benchmark_comparison_table(dialogue_results, table_format="github") + "\n\n")
+        f.write("## Pairwise Exact McNemar's Tests (Sentence Test Set)\n\n")
+        for pair, res in mcnemar_summary.items():
+            f.write(
+                f"- **{pair}:** a_only={res['a_only_correct']}, b_only={res['b_only_correct']}, "
+                f"p={res['p_value']:.4f} ({'significant' if res['significant_05'] else 'n.s.'})\n"
+            )
+        f.write("\n## LaTeX Table\n\n```latex\n" + latex_table + "\n```\n")
+    logger.info(f"Saved report to '{report_path}'.")
 
 
 if __name__ == "__main__":

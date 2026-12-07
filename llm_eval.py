@@ -1,317 +1,296 @@
-"""LLM Zero-Shot Benchmark for Chinese Chengyu Disambiguation.
+"""Strictly Zero-Shot LLM Benchmark (DeepSeek-R1) for Chinese Chengyu Disambiguation.
 
-This module provides:
-1. Zero-shot prompting template structured for Chinese Chengyu semantic disambiguation.
-2. Generic OpenAI client integration (supports OpenAI, vLLM, Ollama, DeepSeek).
-3. Robust JSON/regex response extraction mapping to standardized binary labels.
-4. Deterministic offline mock mode for testing without an active API key.
-5. Batch benchmarking pipeline evaluated via centralized `evaluate.py`.
+Implements Section 3 (Zero-Shot LLM Benchmark) of the SYDE 522 paper:
+1. Strict zero-shot prompting: NO labeled demonstrations and NO dataset idioms in prompt.
+2. Native support for DeepSeek-R1 (`deepseek-reasoner`), capturing both final label
+   and chain-of-thought (`reasoning_content`) for qualitative error analysis.
+3. Resumable JSONL disk caching, bounded concurrency, and exponential backoff retries.
+4. No silent fallback to mock heuristics during real API evaluation.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
 
-from config import ID2LABEL, LABEL2ID, LABEL_IDIOMATIC, LABEL_LITERAL, LLMEvalConfig
+from config import ID2LABEL, LABEL_IDIOMATIC, LABEL_LITERAL, LLMEvalConfig
 from data_loader import IdiomSample
 from evaluate import compute_classification_metrics, print_evaluation_summary
 
 logger = logging.getLogger("chengyu_disambiguation.llm_eval")
 
-SYSTEM_PROMPT = """你是一位精通现代汉语语言学与语义理解的专家。
-你的任务是判断给定的四字成语在特定上下文句子中是作为“字面义（Literal）”还是“比喻/引申义（Idiomatic/Figurative）”使用。
+# STRICTLY ZERO-SHOT PROMPT: No labeled demonstrations, no dataset idioms.
+ZERO_SHOT_SYSTEM_PROMPT = """你是一位精通现代汉语语言学与语用语义分析的专家。
+你的任务是判断给定的四字成语（Chéngyǔ）在特定上下文中是作为“字面义（literal）”还是“比喻/引申义（idiomatic）”使用。
 
-- literal（字面义）：成语按字面汉字的物理动作或词素本义直接组合理解，没有引申或比喻。例如：“猎人射中两只雕，真是一箭双雕”为字面义。
-- idiomatic（比喻义/引申义）：成语脱离字面物理动作，用于指代抽象事理、象征比喻或约定俗成的引申义。例如：“这项政策既环保又创收，真是一箭双雕”为比喻义。
+定义如下：
+- literal：该成语直接按其构成汉字的字面含义或具体物理/历史情景进行字面解读，未发生抽象比喻或词义引申。
+- idiomatic：该成语作为整体惯用语使用，脱离字面物理情景，用于表达约定俗成的比喻义、象征义或抽象引申义。
 
-请只输出合法的 JSON 格式，不要输出其他闲聊内容：
+请仅依据上下文语境独立判断，并只输出如下合法 JSON 对象（不要输出额外说明）：
 {
   "prediction": "literal" 或 "idiomatic",
-  "confidence": 0.0 到 1.0 之间的浮点数,
-  "reasoning": "判断依据的简要说明"
+  "reasoning": "简明扼要的中文判断依据（1-2句话）"
 }"""
 
 
-def build_user_prompt(idiom: str, sentence: str) -> str:
-    """Construct the user prompt for zero-shot LLM evaluation.
+def build_zero_shot_user_prompt(idiom: str, context: str, context_type: str = "sentence") -> str:
+    """Build strictly zero-shot user prompt for a target Chengyu and context."""
+    label_cn = "上下文句子" if context_type == "sentence" else "上下文对话"
+    return (
+        f"目标成语：【{idiom}】\n"
+        f"{label_cn}：\n{context}\n\n"
+        f"请判断目标成语在上述语境中的用法是 \"literal\" 还是 \"idiomatic\"，并按要求输出 JSON。"
+    )
 
-    Args:
-        idiom: 4-character Chengyu.
-        sentence: Surrounding context sentence.
 
-    Returns:
-        str: User prompt string.
+def _sample_cache_key(sample_id: int, idiom: str, context: str, model_name: str) -> str:
+    digest = hashlib.sha256(f"{model_name}|{sample_id}|{idiom}|{context}".encode("utf-8")).hexdigest()
+    return digest[:16]
+
+
+def parse_llm_prediction(response_text: str) -> Tuple[Optional[int], str]:
+    """Parse JSON or fallback label from LLM response text.
+
+    Returns (label_id_or_None, reasoning_str).
     """
-    return f"""目标成语：【{idiom}】
-上下文句子：{sentence}
+    cleaned = (response_text or "").strip()
+    if not cleaned:
+        return None, ""
 
-请分析并判断该成语在上述上下文中的用法是 "literal" 还是 "idiomatic"。"""
+    # 1. JSON block extraction
+    try:
+        json_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        json_text = json_match.group(0) if json_match else cleaned
+        data = json.loads(json_text)
+        pred_str = str(data.get("prediction", "")).strip().lower()
+        reason = str(data.get("reasoning", "")).strip()
+
+        if pred_str in ("literal", "字面", "字面义") or "literal" in pred_str:
+            return LABEL_LITERAL, reason
+        if pred_str in ("idiomatic", "figurative", "比喻", "比喻义", "引申义") or any(
+            k in pred_str for k in ("idiomatic", "figurative", "比喻", "引申")
+        ):
+            return LABEL_IDIOMATIC, reason
+    except Exception:
+        pass
+
+    # 2. Explicit keyword fallback
+    lower_text = cleaned.lower()
+    has_lit = bool(re.search(r"\bliteral\b|字面义", lower_text))
+    has_idiom = bool(re.search(r"\b(idiomatic|figurative)\b|比喻义|引申义", lower_text))
+    if has_lit and not has_idiom:
+        return LABEL_LITERAL, "Parsed via keyword fallback"
+    if has_idiom and not has_lit:
+        return LABEL_IDIOMATIC, "Parsed via keyword fallback"
+
+    return None, f"Unparseable response: {cleaned[:120]}"
 
 
-class LLMClassifier:
-    """Zero-shot LLM classification client supporting OpenAI API and local endpoints."""
+class ZeroShotLLMClassifier:
+    """Strictly zero-shot OpenAI-compatible LLM classifier (DeepSeek-R1 default)."""
 
     def __init__(
         self,
         config: Optional[LLMEvalConfig] = None,
         api_key: Optional[str] = None,
-        mock_mode: bool = False,
         base_url: Optional[str] = None,
     ) -> None:
-        """Initialize the LLM classifier.
-
-        Args:
-            config: Optional LLMEvalConfig instance.
-            api_key: Optional direct API key string.
-            mock_mode: If True or if API key is missing, runs in offline simulated mode.
-            base_url: Optional custom endpoint (e.g. 'http://localhost:8000/v1' for vLLM).
-        """
         self.cfg = config or LLMEvalConfig()
-        is_deepseek = (
-            self.cfg.provider.lower() == "deepseek"
-            or "deepseek" in self.cfg.model_name.lower()
-            or (bool(os.environ.get("DEEPSEEK_API_KEY")) and not api_key)
-        )
+        provider = self.cfg.provider.lower()
 
-        if is_deepseek:
-            self.api_key = (
-                api_key
-                or os.environ.get("DEEPSEEK_API_KEY")
-                or os.environ.get(self.cfg.api_key_env_var, "")
-            )
+        if provider == "deepseek" or "deepseek" in self.cfg.model_name.lower():
+            self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY", "")
             self.base_url = (
                 base_url
                 or self.cfg.base_url
                 or os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
             )
-            if self.cfg.model_name == "gpt-4o-mini":
-                self.cfg.model_name = "deepseek-chat"
-            client_name = f"DeepSeek client ({self.base_url})"
         else:
-            self.api_key = api_key or os.environ.get(self.cfg.api_key_env_var, "")
-            self.base_url = base_url or self.cfg.base_url or os.environ.get("OPENAI_BASE_URL", None)
-            client_name = f"OpenAI client ({self.base_url or 'api.openai.com'})"
+            self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+            self.base_url = base_url or self.cfg.base_url or os.environ.get("OPENAI_BASE_URL")
 
-        if mock_mode or not self.api_key:
-            self.mock_mode = True
-            if not self.api_key and not mock_mode:
-                logger.warning(
-                    "No API key found ('OPENAI_API_KEY' or 'DEEPSEEK_API_KEY'). "
-                    "Running LLM evaluation in offline MOCK mode for benchmarking scaffold demonstration."
-                )
-        else:
-            self.mock_mode = False
-
-        if not self.mock_mode:
-            try:
-                from openai import OpenAI
-
-                self.client = OpenAI(
-                    api_key=self.api_key,
-                    base_url=self.base_url,
-                )
-                logger.info(f"Initialized {client_name} with model '{self.cfg.model_name}'.")
-            except Exception as e:
-                logger.warning(f"Failed to initialize client ({e}). Falling back to mock mode.")
-                self.mock_mode = True
-
-    def _parse_llm_output(self, response_text: str) -> Tuple[int, float, str]:
-        """Robustly extract the predicted label, confidence, and reasoning from LLM text.
-
-        Args:
-            response_text: Raw string returned from LLM.
-
-        Returns:
-            Tuple[int, float, str]: (label_id, confidence, reasoning)
-        """
-        cleaned = response_text.strip()
-
-        # 1. Attempt JSON parsing
-        try:
-            # Strip markdown code blocks if wrapped
-            json_text = cleaned
-            json_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-            if json_match:
-                json_text = json_match.group(0)
-
-            data = json.loads(json_text)
-            pred_str = str(data.get("prediction", "")).strip().lower()
-            conf = float(data.get("confidence", 0.90))
-            reason = str(data.get("reasoning", ""))
-
-            if "literal" in pred_str or "字面" in pred_str:
-                return LABEL_LITERAL, conf, reason
-            elif "idiomatic" in pred_str or "figurative" in pred_str or "引申" in pred_str or "比喻" in pred_str:
-                return LABEL_IDIOMATIC, conf, reason
-        except Exception:
-            pass
-
-        # 2. Regex / Keyword Fallback
-        lower_text = cleaned.lower()
-        if re.search(r"\b(literal|字面义|字面)\b", lower_text):
-            return LABEL_LITERAL, 0.75, "Parsed via keyword fallback"
-        elif re.search(r"\b(idiomatic|figurative|比喻义|引申义)\b", lower_text):
-            return LABEL_IDIOMATIC, 0.75, "Parsed via keyword fallback"
-
-        # Default fallback to idiomatic (statistically common in natural corpus)
-        return LABEL_IDIOMATIC, 0.50, "Unparsed output fallback"
-
-    def _mock_predict(self, idiom: str, sentence: str) -> Tuple[int, float, str]:
-        """Heuristic offline predictor for coursework test runs without API keys.
-
-        Looks for contextual markers and domain vocabulary indicative of literal usage.
-        """
-        literal_markers = ["猎人", "大雕", "墙壁", "凿", "物理", "实际", "真的", "绳", "泥", "土", "射"]
-        is_literal = any(marker in sentence for marker in literal_markers)
-        label = LABEL_LITERAL if is_literal else LABEL_IDIOMATIC
-        conf = 0.85
-        reason = "Offline heuristic simulation: detected concrete physical context marker."
-        return label, conf, reason
-
-    def predict_one(self, idiom: str, sentence: str) -> Dict[str, Any]:
-        """Query LLM for a single sample.
-
-        Args:
-            idiom: 4-character Chengyu.
-            sentence: Context sentence.
-
-        Returns:
-            Dict[str, Any]: Prediction results including label, confidence, reasoning.
-        """
-        if self.mock_mode:
-            pred_id, conf, reason = self._mock_predict(idiom, sentence)
-            return {
-                "idiom": idiom,
-                "sentence": sentence,
-                "predicted_label": ID2LABEL[pred_id],
-                "label_id": pred_id,
-                "confidence": conf,
-                "reasoning": reason,
-                "raw_response": "[MOCK RESPONSE]",
-            }
-
-        user_content = build_user_prompt(idiom, sentence)
-        try:
-            extra_kwargs: Dict[str, Any] = {}
-            # DeepSeek Reasoner (R1) does not support temperature or json_object response_format
-            if "reasoner" not in self.cfg.model_name.lower():
-                extra_kwargs["temperature"] = self.cfg.temperature
-                extra_kwargs["response_format"] = {"type": "json_object"}
-
-            response = self.client.chat.completions.create(
-                model=self.cfg.model_name,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_content},
-                ],
-                max_tokens=self.cfg.max_tokens,
-                **extra_kwargs,
+        if not self.api_key:
+            raise RuntimeError(
+                f"Missing API key for provider '{provider}'. "
+                f"Set DEEPSEEK_API_KEY / OPENAI_API_KEY in environment or .env."
             )
-            raw_text = response.choices[0].message.content or ""
-            reasoning_text = getattr(response.choices[0].message, "reasoning_content", "") or ""
-            pred_id, conf, reason = self._parse_llm_output(raw_text)
-            if reasoning_text and not reason:
-                reason = reasoning_text
 
-            return {
-                "idiom": idiom,
-                "sentence": sentence,
-                "predicted_label": ID2LABEL[pred_id],
-                "label_id": pred_id,
-                "confidence": conf,
-                "reasoning": reason,
-                "raw_response": raw_text,
-            }
-        except Exception as e:
-            err_msg = str(e)
-            logger.error(f"Error querying LLM API: {err_msg}")
-            # If account has exhausted credits (429) or invalid auth (401), switch to mock mode
-            # immediately so subsequent samples don't suffer repeated retry delays
-            if "429" in err_msg or "credits" in err_msg.lower() or "401" in err_msg:
-                logger.warning(
-                    "Detected OpenAI API quota/credit exhaustion or authentication issue. "
-                    "Switching to offline mock simulation for remaining test samples."
+        from openai import OpenAI
+
+        self.client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        logger.info(
+            f"Initialized zero-shot client ({self.base_url or 'api.openai.com'}) "
+            f"with model '{self.cfg.model_name}'."
+        )
+
+    def predict_one(
+        self,
+        idiom: str,
+        context: str,
+        context_type: str = "sentence",
+    ) -> Dict[str, Any]:
+        """Query the LLM for a single zero-shot classification with retry backoff."""
+        user_prompt = build_zero_shot_user_prompt(idiom, context, context_type=context_type)
+        is_reasoner = "reasoner" in self.cfg.model_name.lower() or self.cfg.model_name.lower().startswith("o1") or self.cfg.model_name.lower().startswith("o3")
+
+        extra_kwargs: Dict[str, Any] = {}
+        if not is_reasoner:
+            extra_kwargs["temperature"] = self.cfg.temperature
+            extra_kwargs["response_format"] = {"type": "json_object"}
+
+        last_err: Optional[Exception] = None
+        for attempt in range(1, self.cfg.max_retries + 1):
+            t0 = time.perf_counter()
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.cfg.model_name,
+                    messages=[
+                        {"role": "system", "content": ZERO_SHOT_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    max_tokens=self.cfg.max_tokens,
+                    **extra_kwargs,
                 )
-                self.mock_mode = True
+                latency_sec = time.perf_counter() - t0
+                msg = response.choices[0].message
+                raw_text = msg.content or ""
+                cot_text = getattr(msg, "reasoning_content", "") or ""
+                pred_id, parsed_reason = parse_llm_prediction(raw_text)
 
-            # Fallback on exception
-            pred_id, conf, reason = self._mock_predict(idiom, sentence)
-            return {
-                "idiom": idiom,
-                "sentence": sentence,
-                "predicted_label": ID2LABEL[pred_id],
-                "label_id": pred_id,
-                "confidence": conf,
-                "reasoning": f"Exception fallback ({err_msg})",
-                "raw_response": f"ERROR: {err_msg}",
-            }
+                if pred_id is None and cot_text:
+                    # Secondary parse attempt if model answered only in reasoning_content
+                    pred_id, _ = parse_llm_prediction(cot_text[-400:])
+
+                parse_failed = pred_id is None
+                if parse_failed:
+                    pred_id = LABEL_IDIOMATIC  # Explicit fallback flag tracked in metrics
+
+                return {
+                    "idiom": idiom,
+                    "context": context,
+                    "label_id": int(pred_id),
+                    "predicted_label": ID2LABEL[int(pred_id)],
+                    "parse_failed": parse_failed,
+                    "reasoning": parsed_reason,
+                    "reasoning_content": cot_text,
+                    "raw_response": raw_text,
+                    "latency_sec": latency_sec,
+                }
+            except Exception as exc:
+                last_err = exc
+                wait_s = self.cfg.retry_base_delay * (2 ** (attempt - 1))
+                logger.warning(
+                    f"LLM API error on '{idiom}' (attempt {attempt}/{self.cfg.max_retries}): "
+                    f"{exc}. Retrying in {wait_s:.1f}s..."
+                )
+                time.sleep(wait_s)
+
+        raise RuntimeError(f"LLM API failed after {self.cfg.max_retries} attempts for '{idiom}': {last_err}")
 
 
 def evaluate_llm_zero_shot(
     test_samples: List[IdiomSample],
     config: Optional[LLMEvalConfig] = None,
     api_key: Optional[str] = None,
-    mock_mode: bool = False,
-    max_samples: Optional[int] = None,
+    text_field: str = "sentence",
+    cache_path: Optional[str] = None,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """Execute zero-shot benchmarking across test samples and compute standardized metrics.
-
-    Args:
-        test_samples: List of test IdiomSample objects.
-        config: LLMEvalConfig instance.
-        api_key: Optional explicit API key.
-        mock_mode: Whether to force mock simulation.
-        max_samples: Optional limit on test samples (useful to control API costs/latency).
-        verbose: Whether to print report to console.
-
-    Returns:
-        Dict[str, Any]: Centralized classification metrics dictionary.
-    """
+    """Run strictly zero-shot LLM evaluation across ALL test_samples with JSONL caching."""
     cfg = config or LLMEvalConfig()
-    evaluator = LLMClassifier(config=cfg, api_key=api_key, mock_mode=mock_mode)
+    effective_cache = cache_path or cfg.cache_path
+    os.makedirs(os.path.dirname(effective_cache) or ".", exist_ok=True)
 
-    samples_to_eval = test_samples[:max_samples] if max_samples else test_samples
-    logger.info(
-        f"Evaluating LLM Zero-Shot on {len(samples_to_eval)} samples "
-        f"(model='{cfg.model_name}', mock_mode={evaluator.mock_mode})..."
-    )
+    # Load existing cached responses
+    cache: Dict[str, Dict[str, Any]] = {}
+    if os.path.exists(effective_cache):
+        with open(effective_cache, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    rec = json.loads(line)
+                    cache[rec["cache_key"]] = rec
+        logger.info(f"Loaded {len(cache)} cached LLM predictions from '{effective_cache}'.")
 
+    # Identify uncached samples
+    pending: List[Tuple[str, IdiomSample]] = []
+    for s in test_samples:
+        ctx = s.get_text(text_field)
+        key = _sample_cache_key(s.sample_id, s.idiom, ctx, cfg.model_name)
+        if key not in cache:
+            pending.append((key, s))
+
+    if pending:
+        classifier = ZeroShotLLMClassifier(config=cfg, api_key=api_key)
+        cache_lock = threading.Lock()
+        logger.info(
+            f"Querying {cfg.model_name} on {len(pending)} uncached samples "
+            f"(field='{text_field}', workers={cfg.max_workers})..."
+        )
+
+        def _worker(item: Tuple[str, IdiomSample]) -> Tuple[str, Dict[str, Any]]:
+            key, sample = item
+            ctx = sample.get_text(text_field)
+            res = classifier.predict_one(sample.idiom, ctx, context_type=text_field)
+            res["cache_key"] = key
+            res["sample_id"] = sample.sample_id
+            res["gold_label"] = sample.label
+            return key, res
+
+        completed = 0
+        with ThreadPoolExecutor(max_workers=cfg.max_workers) as pool:
+            futures = [pool.submit(_worker, item) for item in pending]
+            for fut in as_completed(futures):
+                key, res = fut.result()
+                with cache_lock:
+                    cache[key] = res
+                    with open(effective_cache, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(res, ensure_ascii=False) + "\n")
+                    completed += 1
+                    if completed % 15 == 0 or completed == len(pending):
+                        logger.info(f"Completed {completed}/{len(pending)} LLM calls.")
+
+    # Assemble ordered predictions matching test_samples 1-for-1
+    records: List[Dict[str, Any]] = []
+    y_true: List[int] = []
     y_pred: List[int] = []
-    y_prob: List[float] = []
-    y_true: List[int] = [s.label for s in samples_to_eval]
+    latencies: List[float] = []
+    parse_failures = 0
 
-    for i, s in enumerate(samples_to_eval):
-        res = evaluator.predict_one(s.idiom, s.sentence)
-        pred_id = res["label_id"]
-        conf = res["confidence"]
-
-        # Approximate positive class (idiomatic) probability from confidence
-        prob_idiomatic = conf if pred_id == LABEL_IDIOMATIC else (1.0 - conf)
-
-        y_pred.append(pred_id)
-        y_prob.append(prob_idiomatic)
-
-        if not evaluator.mock_mode and cfg.batch_delay_seconds > 0:
-            time.sleep(cfg.batch_delay_seconds)
-
-        if (i + 1) % 25 == 0 or (i + 1) == len(samples_to_eval):
-            logger.info(f"Evaluated {i + 1}/{len(samples_to_eval)} samples.")
+    for s in test_samples:
+        ctx = s.get_text(text_field)
+        key = _sample_cache_key(s.sample_id, s.idiom, ctx, cfg.model_name)
+        rec = cache[key]
+        records.append(rec)
+        y_true.append(s.label)
+        y_pred.append(int(rec["label_id"]))
+        latencies.append(float(rec.get("latency_sec", 0.0)))
+        if rec.get("parse_failed"):
+            parse_failures += 1
 
     metrics = compute_classification_metrics(
         y_true=y_true,
         y_pred=y_pred,
-        y_prob=y_prob,
+        y_score=None,  # Discrete zero-shot label output (no calibrated probability)
         target_names=["literal", "idiomatic"],
     )
+    metrics["y_pred"] = y_pred
+    metrics["y_score"] = None
+    metrics["records"] = records
+    metrics["parse_failures"] = parse_failures
+    metrics["avg_latency_ms"] = 1000.0 * float(sum(latencies) / max(1, len(latencies)))
+    metrics["total_infer_time_sec"] = float(sum(latencies))
 
-    model_title = f"LLM Zero-Shot Baseline ({cfg.model_name}{' [MOCK]' if evaluator.mock_mode else ''})"
     if verbose:
-        print_evaluation_summary(metrics, model_name=model_title)
-
+        print_evaluation_summary(
+            metrics,
+            model_name=f"Zero-Shot LLM ({cfg.model_name} | {text_field})",
+        )
     return metrics

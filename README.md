@@ -1,153 +1,103 @@
-# Context-Dependent Chinese Chengyu Disambiguation Pipeline
+# Evaluating Chinese Idiom Recognition Using Machine Learning Techniques
 
-A research and engineering codebase for context-dependent sequence classification of Chinese four-character idioms (*Chengyu*, 成语) into **idiomatic (比喻义/引申义)** versus **literal (字面义)** usage.
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/civ-valerie/chinese-idiom-ai-translation/blob/main/chengyu_idiom_benchmark_colab.ipynb)
 
----
-
-## 1. Project Framing & Theoretical Formulation
-
-### The Problem
-Chinese *Chengyu* are fixed four-character idiomatic expressions derived from historical anecdotes and classical poetry. While conventionally employed figuratively (e.g., 拔苗助长 = *hurrying things up only to spoil them*), Chengyu can also be used in literal physical senses (e.g., *actually pulling up rice seedlings in a field*).
-
-### Non-Anomaly Framing
-Unlike out-of-distribution (OOD) or anomaly-detection paradigms that treat literal occurrences as foreign outliers, this project formulates the task strictly as **context-dependent sequence classification**. Both literal and idiomatic occurrences are valid semantic structures whose interpretation is conditioned on surrounding textual context.
-
-### Formulations Compared
-1. **Classical Baseline 1:** TF-IDF with Chinese morphological segmentation (`jieba`) + L2-regularized Logistic Regression.
-2. **Classical Baseline 2:** TF-IDF + Support Vector Classifier (SVC) using a non-linear Radial Basis Function (RBF) kernel.
-3. **Deep Contextual Representation:** `bert-base-chinese` fine-tuned via the Hugging Face `Trainer` API with bidirectional cross-attention across idiom-context sequence pairs.
-4. **Few/Zero-Shot Baseline:** LLM prompt-based zero-shot classification via OpenAI API structure (with offline heuristic mock support).
+Empirical evaluation codebase and self-contained Google Colab GPU notebook for **SYDE 522 (Foundations of AI)** — *Evaluating Chinese Idiom Recognition in Chinese-to-English Translations using Machine Learning Techniques*.
 
 ---
 
-## 2. Codebase Architecture
+## 1. Research Objective
 
-```
+Chinese four-character idioms (*Chéngyǔ*, 成语) are non-compositional expressions whose figurative meanings cannot be derived from their individual characters. Misclassifying idiomatic usage as literal causes severe downstream failures in Chinese-to-English machine translation.
+
+This repository benchmarks three distinct AI/ML paradigms on **context-dependent binary idiomaticity detection** (`literal` = `0` vs. `idiomatic` = `1`) using the Chinese subset of [`Almheiri/MultIdiom`](https://huggingface.co/datasets/Almheiri/MultIdiom) ($N = 600$ instances across 299 unique *Chéngyǔ*, balanced 300 literal / 300 idiomatic):
+
+1. **TF-IDF (Character N-Grams) + Logistic Regression (L2):** Interpretable probabilistic linear baseline using overlapping character n-grams (L2 unit-normalized, train-only IDF), with 5-fold Idiom-Disjoint `GroupKFold` tuning and feature weight auditing.
+2. **TF-IDF (Character N-Grams) + Linear SVM (Hinge Loss):** Maximum-margin linear classifier (`LinearSVC(loss="hinge")`) over the same character n-gram space, tuned via 5-fold Idiom-Disjoint `GroupKFold`.
+3. **Fine-Tuned `bert-base-chinese`:** Bidirectional Transformer sequence-pair classifier (`[CLS] Chéngyǔ [SEP] Context [SEP]`, `truncation="only_second"`) fine-tuned across 3 random seeds (`42, 123, 456`) with validation Macro-F1 checkpoint selection.
+4. **Zero-Shot `DeepSeek-R1` (`deepseek-reasoner`):** Strictly zero-shot reasoning LLM benchmark (zero labeled demonstrations, zero dataset idioms in prompt) evaluated on the exact same held-out test set with resumable JSONL caching.
+
+---
+
+## 2. Experimental Protocol & Diagnostics
+
+### Idiom-Disjoint Partitioning (Zero Idiom Overlap)
+Records are grouped by unique *Chéngyǔ* (`GroupShuffleSplit`) so that test idioms are never seen during training or validation:
+
+| Split | Samples ($N$) | Unique Idioms | Literal | Idiomatic |
+| :--- | :---: | :---: | :---: | :---: |
+| **Train** | 420 | 209 | 210 | 210 |
+| **Validation** | 60 | 30 | 30 | 30 |
+| **Test (Held-Out)** | 120 | 60 | 60 | 60 |
+
+### Focused Diagnostic Probes
+- **Character N-Grams vs. `jieba` Word Segmentation Ablation:** Empirically tests whether whitespace-free character n-grams outperform morphological word segmentation for Chinese TF-IDF baselines.
+- **Logistic Regression Weight Audit:** Extracts top literal-favoring and idiomatic-favoring character n-grams to inspect what sparse linear models rely on.
+- **Idiom-Masked Context-Only Probe (`[MASK]`):** Evaluates trained models with the *Chéngyǔ* hidden to measure reliance on sentence-level stylistic cues.
+- **Cross-Register Generalization (`sentence` → `dialogue`):** Evaluates sentence-trained models zero-transfer on the conversational `dialogue` contexts of the exact same 60 held-out unseen idioms ($N = 120$), directly alongside zero-shot `DeepSeek-R1`.
+
+### Metrics & Statistical Rigor
+All models are evaluated on identical test instances using **Accuracy**, **Macro-F1** (primary metric), **Literal F1**, **Idiomatic F1**, **Idiomatic Recall** (translation-critical), **ROC-AUC** (for continuous-score models), **95% bootstrap confidence intervals** (5,000 resamples), and **exact two-sided McNemar's tests** for pairwise model comparisons.
+
+---
+
+## 3. Running on Google Colab (Recommended)
+
+[chengyu_idiom_benchmark_colab.ipynb](chengyu_idiom_benchmark_colab.ipynb) is 100% self-contained and requires no local file uploads.
+
+1. Click the **Open in Colab** badge above (or upload `chengyu_idiom_benchmark_colab.ipynb` to Google Colab).
+2. Switch hardware to **Runtime → Change runtime type → T4 GPU**.
+3. Add `DEEPSEEK_API_KEY` in Colab **Secrets** (key icon in the left sidebar) and enable notebook access — or paste it when prompted in Cell 2.
+4. Click **Runtime → Run all** (~5–7 minutes total on a T4 GPU).
+5. Save the executed notebook (`File → Download → Download .ipynb`) and the auto-downloaded `chengyu_results.zip`.
+
+### Generated Artifacts (`chengyu_results.zip`)
+- `figures/fig1_confusion_matrices.{png,pdf}` — 2×2 confusion matrix grid across all 4 models.
+- `figures/fig2_roc_curves.{png,pdf}` — ROC curves for TF-IDF + LogReg, Linear SVM, and BERT + DeepSeek-R1 operating point.
+- `figures/fig3_logreg_feature_weights.{png,pdf}` — Top weighted Chinese character n-grams (CJK font auto-configured).
+- `figures/fig4_generalization_transfer.{png,pdf}` — In-domain Sentence vs. Idiom-Masked vs. Cross-Register Dialogue Macro-F1 comparison.
+- `latex_tables.tex` — Publication-ready `booktabs` LaTeX tables.
+- `all_results.json` — Complete structured metrics, CIs, McNemar $p$-values, and ablations.
+- `sentence_error_cases.csv` & `dialogue_error_cases.csv` — Per-sample error tables with DeepSeek-R1 reasoning snippets.
+- `deepseek_r1_*_cache.jsonl` — Cached raw LLM responses and chain-of-thought traces for reproducibility.
+
+---
+
+## 4. Repository Structure
+
+```text
 .
-├── config.py             # Hyperparameters, label mappings, and Apple Silicon MPS device selection
-├── data_loader.py        # HF MultIdiom ingestion, context isolation, and jieba tokenization pipeline
-├── classical_models.py   # TF-IDF + Logistic Regression and TF-IDF + SVC (RBF) scikit-learn Pipelines
-├── bert_classifier.py    # bert-base-chinese Sequence Classifier, Trainer API, and MPS acceleration
-├── llm_eval.py           # Zero-shot LLM baseline client (OpenAI API structure with offline mock mode)
-├── evaluate.py           # Centralized evaluation module (Precision, Recall, F1, Confusion Matrix, ROC-AUC)
-├── main.py               # Unified CLI driver orchestrating training, evaluation, and comparative reports
-├── requirements.txt      # Dependency specification
-└── benchmark_summary.md  # Generated benchmarking report
+├── chengyu_idiom_benchmark_colab.ipynb  # Self-contained Colab GPU benchmark notebook
+├── config.py                            # Hyperparameters, label mappings, CUDA/MPS/CPU device selection
+├── data_loader.py                       # Almheiri/MultIdiom loader, Idiom-Disjoint splits, masking & stats
+├── classical_models.py                  # Char n-gram TF-IDF + L2 LogReg & Linear SVM (GroupKFold CV + weight audit)
+├── bert_classifier.py                   # Multi-seed bert-base-chinese sequence-pair Trainer & evaluator
+├── llm_eval.py                          # Strictly zero-shot DeepSeek-R1 client with JSONL cache & concurrency
+├── evaluate.py                          # Standardized metrics, 95% bootstrap CIs, McNemar's test & LaTeX export
+├── main.py                              # Local CLI runner mirroring the Colab experimental protocol
+├── requirements.txt                     # Python dependencies
+├── .env.example                         # Template for API key environment variables
+└── README.md                            # Project documentation
 ```
 
 ---
 
-## 3. Key Components & Implementation Details
+## 5. Local CLI Usage (Optional)
 
-### A. Data Ingestion & Context Isolation (`data_loader.py`)
-- Ingests the Chinese subset of [`Almheiri/MultIdiom`](https://huggingface.co/datasets/Almheiri/MultIdiom) (MIDI benchmark).
-- Implements `isolate_target_phrase_and_context(sentence, idiom)`:
-  - Exact match partition into `(left_context, target_phrase, right_context)`.
-  - Robust fuzzy window search to handle morphological/orthographic variants (e.g., 钩心斗角 vs 勾心斗角, 照壁透光 vs 凿壁偷光).
-- Classical ML morphological tokenization via `jieba`:
-  - Registers all 4-character idioms into jieba's custom user vocabulary to prevent premature character splitting.
-  - Strips Chinese punctuation while retaining salient grammatical and contextual particles.
-- Evaluation split regimes:
-  - **Stratified Random Split:** Preserves equal balance of literal and idiomatic classes.
-  - **Idiom-Disjoint Split (`--idiom-disjoint`):** Groups instances by unique Chengyu so test idioms are never observed during training (probing out-of-lexicon generalization).
-
-### B. Classical Machine Learning Pipelines (`classical_models.py`)
-- **Pipeline 1 (`TF-IDF + Logistic Regression`):**
-  - Sublinear TF scaling with unigram and bigram extraction (`ngram_range=(1, 2)`).
-  - L-BFGS solver with balanced class weighting.
-- **Pipeline 2 (`TF-IDF + SVC RBF`):**
-  - Non-linear kernel capturing contextual word co-occurrences.
-  - Platt probability calibration enabled for ROC-AUC benchmarking.
-
-### C. Deep Learning Sequence Classification (`bert_classifier.py`)
-- Pretrained base: `bert-base-chinese`.
-- Formulated as **sequence-pair classification**:
-  - Segment A ($S_A$): Target Chengyu (e.g., `拔苗助长`)
-  - Segment B ($S_B$): Surrounding sentence context
-  - Combined representation: `[CLS] Chengyu [SEP] Sentence Context [SEP]` with `token_type_ids` `[0...0, 1...1]`.
-  - Truncation set to `truncation="only_second"`: guarantees the target idiom is preserved.
-- **Hardware Acceleration for macOS:**
-  - Automatically queries `torch.backends.mps.is_available()` and `torch.backends.mps.is_built()`.
-  - Tensors and models explicitly bound to the `mps` device.
-  - Integrates directly with Hugging Face `Trainer` on Apple Silicon.
-
-### D. LLM Zero-Shot Benchmarking (`llm_eval.py`)
-- Uses a standard OpenAI API client structure (`openai.OpenAI`).
-- Prompt engineered with Chinese linguistic role-definition and structured JSON output schema.
-- Resilient response parsing (JSON decoding + regex/keyword fallbacks).
-- Built-in **offline heuristic mock mode** (`--llm-mock`) enabling full test execution without requiring API credits.
-
-### E. Centralized Evaluation Module (`evaluate.py`)
-Uniform benchmarking across all 4 architectures computes:
-- Accuracy
-- Macro-Averaged Precision, Recall, and F1-score
-- Positive-Class (Idiomatic) Precision, Recall, and F1-score
-- Receiver Operating Characteristic Area Under the Curve (ROC-AUC)
-- Formatted $2 \times 2$ Confusion Matrix with explicit TN, FP, FN, and TP breakdowns
-
----
-
-## 4. Setup & Installation
-
-### Environment Setup
 ```bash
-# 1. Create a virtual environment (Python 3.10 or 3.11 recommended)
+# 1. Create and activate virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
+pip install --upgrade pip && pip install -r requirements.txt
 
-# 2. Install dependencies
-pip install --upgrade pip
-pip install -r requirements.txt
+# 2. Configure API key (copy .env.example -> .env and set DEEPSEEK_API_KEY)
+cp .env.example .env
+
+# 3. Run full benchmark + diagnostics (Idiom-Disjoint by default)
+python main.py --model all --run-diagnostics
+
+# 4. Run individual model families
+python main.py --model classical --run-diagnostics
+python main.py --model bert --epochs 4 --seeds 42 123 456
+python main.py --model llm --llm-model deepseek-reasoner
 ```
-
----
-
-## 5. Usage Guide & CLI Commands
-
-### Run Full Comparative Benchmark (All 4 Models)
-```bash
-python main.py --model all --epochs 3 --batch-size 16
-```
-
-### Run Only Classical ML Pipelines
-```bash
-python main.py --model classical
-```
-
-### Run Only BERT Sequence Classifier
-```bash
-python main.py --model bert --epochs 3 --batch-size 16
-```
-
-### Run Only LLM Zero-Shot Baseline
-```bash
-# With OpenAI API Key
-export OPENAI_API_KEY="sk-..."
-python main.py --model llm --llm-model gpt-4o-mini --llm-max-samples 50
-
-# Without API Key (Offline Mock Mode)
-python main.py --model llm --llm-mock --llm-max-samples 50
-```
-
-### Test Unseen Idiom Generalization (Idiom-Disjoint Split)
-```bash
-python main.py --model all --idiom-disjoint --epochs 3
-```
-
----
-
-## 6. Empirical Benchmark Results
-
-Evaluated on the Chinese subset of `Almheiri/MultIdiom` (Stratified Random Split, $N=120$ test instances):
-
-| Model Architecture | Accuracy | Macro F1 | Macro Prec | Macro Rec | Idiomatic F1 | ROC-AUC |
-|:-------------------|:--------:|:--------:|:----------:|:---------:|:------------:|:-------:|
-| **TF-IDF + Logistic Regression** | 0.9000 | 0.8993 | 0.9114 | 0.9000 | 0.8909 | 0.9525 |
-| **TF-IDF + SVC (RBF)** | 0.8833 | 0.8822 | 0.8993 | 0.8833 | 0.8704 | 0.9542 |
-| **BERT (`bert-base-chinese` MPS)** | **0.9583** | **0.9583** | **0.9595** | **0.9583** | **0.9593** | **0.9986** |
-| **LLM Zero-Shot Baseline (Mock)** | 0.6000 | 0.4886 | 0.7857 | 0.5714 | 0.7273 | 0.5714 |
-
-### Observations:
-1. **Context Matters:** Classical TF-IDF models achieve ~90% accuracy purely from bag-of-words co-occurrence (e.g., physical objects vs. abstract descriptors in surrounding context).
-2. **Cross-Attention Superiority:** `bert-base-chinese` delivers state-of-the-art disambiguation (95.8% Macro F1, 0.9986 ROC-AUC) due to bidirectional self-attention between the idiom tokens and sentence constituents.
-3. **Apple Silicon Acceleration:** Fine-tuning on Apple Silicon via `mps` completes 2 full epochs over 420 Chinese sentences in ~30 seconds.

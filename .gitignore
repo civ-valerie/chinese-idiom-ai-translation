@@ -16,8 +16,13 @@ ENV/
 # Model Checkpoints and Cache
 saved_models/
 checkpoints/
+results/bert_runs/
+results/bert_checkpoints/
 tmp_*/
 .cache/
+
+# Draft papers / private course documents
+Rough Draft for Final Paper*.pdf
 
 # Archives
 *.zip
