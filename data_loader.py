@@ -195,11 +195,6 @@ def load_and_preprocess_multidiom(
         parse_raw_sample(r, idx) for idx, r in enumerate(raw_records)
     ]
 
-    # Register 4-character Chengyu in jieba for the optional word-segmentation ablation
-    for s in samples:
-        if len(s.idiom) == 4:
-            jieba.add_word(s.idiom)
-
     labels = [s.label for s in samples]
 
     if idiom_disjoint:
@@ -250,6 +245,12 @@ def load_and_preprocess_multidiom(
             stratify=train_val_y,
             random_state=cfg.random_state,
         )
+
+    # Register ONLY training-split 4-character Chengyu in jieba (no val/test vocabulary leakage)
+    for idiom in {s.idiom for s in train_samples}:
+        if len(idiom) == 4:
+            jieba.add_word(idiom)
+    _jieba_tokenize_cached.cache_clear()
 
     logger.info(
         f"Data partitioned: Train={len(train_samples)} ({len({s.idiom for s in train_samples})} idioms), "

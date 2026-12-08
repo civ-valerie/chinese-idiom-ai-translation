@@ -97,7 +97,7 @@ class BertConfig:
     batch_size: int = 16
     learning_rate: float = 2e-5
     num_train_epochs: int = 4
-    warmup_ratio: float = 0.1
+    warmup_steps: int = 10
     weight_decay: float = 0.01
     output_dir: str = "./saved_models/bert_chengyu"
     logging_steps: int = 10

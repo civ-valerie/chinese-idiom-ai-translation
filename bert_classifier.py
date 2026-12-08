@@ -173,7 +173,7 @@ def train_bert_classifier(
         "per_device_eval_batch_size": cfg.batch_size * 2,
         "num_train_epochs": cfg.num_train_epochs,
         "weight_decay": cfg.weight_decay,
-        "warmup_ratio": cfg.warmup_ratio,
+        "warmup_steps": cfg.warmup_steps,
         "logging_steps": cfg.logging_steps,
         "load_best_model_at_end": bool(val_dataset),
         "metric_for_best_model": "f1_macro" if val_dataset else None,
